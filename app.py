@@ -49,7 +49,7 @@ _YT_EXTRACTOR_ARGS = {"youtube": {"player_client": _YT_CLIENTS}}
 # first. Whichever one last worked is remembered and tried first next time.
 # When both have just failed, only one is tried for ten minutes, so a phone
 # waiting on a song is never kept waiting twice.
-BUILD = "2026-12-25d"
+BUILD = "2026-12-25e"
 _YT_MODES = ["list", "auto"] if _YT_ENV else ["auto", "list"]
 _yt_state = {"mode": _YT_MODES[0], "down_at": 0.0, "ok_at": 0.0, "error": ""}
 
@@ -409,7 +409,7 @@ def _yt_rank(r: dict) -> float:
 #   2. Anything that is plainly not a song is dropped: too short, too long, or
 #      named like a reaction, a tutorial, a set, a loop.
 #   3. What is left is ordered by how well its name answers the words typed,
-#      then by whether it is the clean audio upload, then by plays.
+#      and between equals, by most views (see _song_rank).
 # Only when the phone asks for it (music=1). The YouTube tab stays a plain
 # YouTube search, for the day he wants a set or a video on purpose.
 _NOT_A_SONG = re.compile(
@@ -445,37 +445,35 @@ def _is_a_song(r: dict, qwords: list) -> bool:
     return True
 
 
-def _song_rank(r: dict, qwords: list, music_pos) -> float:
-    import math
-    title = (r.get("title") or "").lower()
-    artist = (r.get("artist") or "").lower()
-    have = set(_fold_words(title) + _fold_words(artist))
+_PIN_SONGS = 2          # how many of YouTube Music's own songs lead the list
+
+
+def _song_rank(r: dict, qwords: list, music_pos) -> tuple:
+    """Sort key, biggest first.
+
+    John: "can we also have it ranked by most veiws."
+
+    1. How well the NAME answers what he typed. A remix, an edit or a live cut
+       he did not ask for counts a little less than the song itself.
+    2. Between results that answer equally well, MOST VIEWS FIRST.
+    The one exception: the first two songs YouTube Music itself files under
+    those words lead their group, in its order. They are the song, and that
+    list carries no view count to rank them by; without the pin the real track
+    would sit under every fan upload of it.
+    """
+    title_words = _fold_words(r.get("title"))
+    have = set(title_words + _fold_words(r.get("artist")))
     hit = sum(1 for w in qwords if w in have)
-    frac = (hit / len(qwords)) if qwords else 0.0
-    # THE WORDS HE TYPED COME FIRST. Everything else only ever breaks a tie
-    # between results that answer them equally well: a catalogue song that
-    # matches three words of five must not outrank the remix that matches all
-    # five, so the bonuses shrink with the square of the match.
-    score = 100.0 * frac
-    near = frac * frac
-    if music_pos is not None:
-        score += (45 - min(music_pos, 9) * 3) * near  # YouTube Music calls it a song; its own order counts
-    if artist.endswith("- topic") or " - topic" in artist:
-        score += 22 * near                            # the clean catalogue audio
-    for k in ("official audio", "(audio)", "original mix", "extended mix"):
-        if k in title:
-            score += 8
-    for k in ("official video", "official music video", "music video", "visualizer", "lyric"):
-        if k in title:
-            score -= 6
-    # a remix, an edit or a live cut he did not ask for sits below the song itself
+    name = round(100.0 * (hit / len(qwords))) if qwords else 0
     for k in ("remix", "edit", "bootleg", "flip", "vip", "live", "acoustic", "cover", "instrumental"):
-        if k in _fold_words(title) and k not in qwords:
-            score -= 12
-    views = r.get("views") or 0
-    if views:
-        score += min(math.log10(views + 10) * 2.5, 20)
-    return score
+        if k in title_words and k not in qwords:
+            name -= 12
+    try:
+        views = int(r.get("views") or 0)
+    except (TypeError, ValueError):
+        views = 0
+    pinned = music_pos is not None and music_pos < _PIN_SONGS
+    return (name, 1 if pinned else 0, -music_pos if pinned else 0, views)
 
 
 def _yt_music_ids(query: str, limit: int = 10) -> list:

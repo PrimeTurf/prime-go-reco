@@ -49,7 +49,7 @@ _YT_EXTRACTOR_ARGS = {"youtube": {"player_client": _YT_CLIENTS}}
 # first. Whichever one last worked is remembered and tried first next time.
 # When both have just failed, only one is tried for ten minutes, so a phone
 # waiting on a song is never kept waiting twice.
-BUILD = "2026-12-25b"
+BUILD = "2026-12-25c"
 _YT_MODES = ["list", "auto"] if _YT_ENV else ["auto", "list"]
 _yt_state = {"mode": _YT_MODES[0], "down_at": 0.0, "ok_at": 0.0, "error": ""}
 
@@ -1422,6 +1422,25 @@ async def remove(
     want = {x.strip() for x in str(ids).split(",") if x.strip()}
     if not want:
         return {"ok": True, "removed": 0}
+    # TELL THE LAPTOP. Taking a song out of the cloud is half a delete: the
+    # desktop still holds the file and the row, and its next sync put the song
+    # straight back. A note of every id removed is left for it; it reads the
+    # note on its twenty second tick, takes the songs out of its own library,
+    # and clears the note. Best effort, and never a reason to fail the delete.
+    try:
+        import time as _t
+        nk = f"u/{space}/inbox_removed.json"
+        cur_n = []
+        try:
+            got_n = _j.loads(s3.get_object(Bucket=bucket, Key=nk)["Body"].read().decode("utf-8"))
+            cur_n = got_n.get("removed", []) if isinstance(got_n, dict) else (got_n or [])
+        except Exception:
+            cur_n = []
+        cur_n += [{"id": int(x), "ts": int(_t.time() * 1000)} for x in sorted(want) if x.isdigit()]
+        s3.put_object(Bucket=bucket, Key=nk, Body=_j.dumps({"removed": cur_n[-500:]}).encode("utf-8"),
+                      ContentType="application/json", CacheControl="no-cache")
+    except Exception:
+        pass
     key = f"u/{space}/library.json"
     try:
         obj = s3.get_object(Bucket=bucket, Key=key)

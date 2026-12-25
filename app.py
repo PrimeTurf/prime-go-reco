@@ -35,9 +35,59 @@ app = FastAPI(title="Prime Go reco-service")
 # YouTube blocks the default "web" client from datacenter IPs ("Sign in to
 # confirm you're not a bot"). These alternate player clients often resolve
 # without cookies; yt-dlp tries them in order. Overridable via env.
-_YT_CLIENTS = [c.strip() for c in os.getenv(
-    "YT_PLAYER_CLIENTS", "tv,mweb,web_safari,android,ios").split(",") if c.strip()]
+_YT_ENV = os.getenv("YT_PLAYER_CLIENTS", "").strip()
+_YT_CLIENTS = [c.strip() for c in (
+    _YT_ENV or "tv,mweb,web_safari,android,ios").split(",") if c.strip()]
 _YT_EXTRACTOR_ARGS = {"youtube": {"player_client": _YT_CLIENTS}}
+
+# WHICH YOUTUBE SETTINGS WORK FROM HERE.
+# The list above was chosen before yt-dlp needed a JavaScript engine for
+# YouTube (it has since late 2025; the Dockerfile installs deno for it). With
+# the engine present, yt-dlp's OWN choice of player clients is the one its
+# maintainers keep working, so that is tried first ("auto"), and the fixed list
+# second ("list"). Set YT_PLAYER_CLIENTS in the environment to put the list
+# first. Whichever one last worked is remembered and tried first next time.
+# When both have just failed, only one is tried for ten minutes, so a phone
+# waiting on a song is never kept waiting twice.
+BUILD = "2026-12-25b"
+_YT_MODES = ["list", "auto"] if _YT_ENV else ["auto", "list"]
+_yt_state = {"mode": _YT_MODES[0], "down_at": 0.0, "ok_at": 0.0, "error": ""}
+
+
+def _yt_opts(mode: str) -> dict:
+    return {} if mode == "auto" else {"extractor_args": _YT_EXTRACTOR_ARGS}
+
+
+def _yt_try(run):
+    """run(extra_opts) -> value, with the settings that last worked first."""
+    import time as _time
+    first = _yt_state["mode"]
+    order = [first] + [m for m in _YT_MODES if m != first]
+    if _time.time() - _yt_state["down_at"] < 600:
+        order = order[:1]
+    err = None
+    for mode in order:
+        try:
+            out = run(_yt_opts(mode))
+        except Exception as e:           # noqa: BLE001 - reported to the caller below
+            err = e
+            continue
+        _yt_state.update(mode=mode, ok_at=_time.time(), down_at=0.0, error="")
+        return out
+    _yt_state.update(down_at=_time.time(), error=str(err)[:300])
+    raise err
+
+
+def _js_runtime() -> str:
+    """The JavaScript engine yt-dlp will find, e.g. 'deno 2.9.8'. '' if none."""
+    exe = shutil.which("deno")
+    if not exe:
+        return ""
+    try:
+        out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=10)
+        return (out.stdout or "").splitlines()[0].strip()
+    except Exception:
+        return "deno"
 
 # ---------------------------------------------------------------------------
 # CORS: fully open. The phone lives on a Cloudflare R2 origin and calls us
@@ -58,7 +108,85 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 @app.get("/health")
 async def health():
-    return {"ok": True}
+    # "ok" is all Render needs. The rest says WHICH build is live, so nobody
+    # has to guess whether a redeploy took.
+    return {"ok": True, "build": BUILD,
+            "ytdlp": getattr(yt_dlp.version, "__version__", "?")}
+
+
+# ---------------------------------------------------------------------------
+# GET /selftest  -- can this server actually get a YouTube song? In words.
+# ---------------------------------------------------------------------------
+# /stream answers a refusal with a 502, and a 502 is all most tools show. For
+# months the note in this file said "YouTube refuses this server's address",
+# and nobody had ever seen YouTube say so: the old downloader printed the same
+# generic line for every kind of failure. This endpoint always answers 200 and
+# spells out what happened, per setting, including whether the audio itself
+# can be fetched. It never returns a media address.
+_selftest_cache = {}
+
+
+def _selftest_sync(vid: str) -> dict:
+    import time as _time
+    out = {"build": BUILD,
+           "ytdlp": getattr(yt_dlp.version, "__version__", "?"),
+           "js_runtime": _js_runtime() or None,
+           "video": vid, "prefers": _yt_state["mode"], "youtube": {}}
+    target = f"https://www.youtube.com/watch?v={vid}"
+    base = {"quiet": True, "no_warnings": True, "skip_download": True,
+            "format": ("bestaudio[protocol^=http][ext=m4a]/bestaudio[protocol^=http][ext=mp3]"
+                       "/bestaudio[protocol^=http]/bestaudio/best"),
+            "socket_timeout": 8, "retries": 0, "extractor_retries": 0,
+            "noplaylist": True}
+    for mode in _YT_MODES:
+        t0 = _time.time()
+        row = {"ok": False}
+        try:
+            with yt_dlp.YoutubeDL({**base, **_yt_opts(mode)}) as ydl:
+                info = ydl.extract_info(target, download=False)
+            url = info.get("url") or ""
+            row.update(title=(info.get("title") or "")[:80], ext=info.get("ext"),
+                       protocol=info.get("protocol"), has_address=bool(url))
+            if url:
+                # the address is no use if the audio behind it is refused
+                try:
+                    h = dict(info.get("http_headers") or {})
+                    h["Range"] = "bytes=0-2047"
+                    with httpx.Client(timeout=10.0, follow_redirects=True) as c:
+                        r = c.get(url, headers=h)
+                    row.update(audio_status=r.status_code, audio_bytes=len(r.content))
+                    row["ok"] = r.status_code in (200, 206) and len(r.content) > 0
+                except Exception as e:      # noqa: BLE001
+                    row["audio_error"] = str(e)[:200]
+        except Exception as e:              # noqa: BLE001
+            row["error"] = str(e)[:400]
+        row["seconds"] = round(_time.time() - t0, 1)
+        out["youtube"][mode] = row
+    out["youtube_ok"] = any(r.get("ok") for r in out["youtube"].values())
+    try:
+        res = _search_sync("fisher losing it", "soundcloud", 2)
+        out["soundcloud_search"] = {"ok": bool(res), "count": len(res),
+                                    "src": (res[0].get("src") if res else None)}
+    except Exception as e:                  # noqa: BLE001
+        out["soundcloud_search"] = {"ok": False, "error": str(e)[:200]}
+    # set or not set; never the values
+    out["spotify_search"] = bool(os.getenv("SPOTIFY_CLIENT_ID", "").strip()
+                                 and os.getenv("SPOTIFY_CLIENT_SECRET", "").strip())
+    return out
+
+
+@app.get("/selftest")
+async def selftest(v: str = Query("jNQXAC9IVRw")):
+    import time as _time
+    vid = v if re.fullmatch(r"[A-Za-z0-9_-]{11}", v or "") else "jNQXAC9IVRw"
+    hit = _selftest_cache.get(vid)
+    if hit and _time.time() - hit[0] < 120:      # two minutes: nobody hammers YouTube through this
+        return hit[1]
+    out = await asyncio.to_thread(_selftest_sync, vid)
+    if len(_selftest_cache) > 20:
+        _selftest_cache.clear()
+    _selftest_cache[vid] = (_time.time(), out)
+    return out
 
 
 # A catch-all OPTIONS handler so any preflight always gets a permissive answer,
@@ -275,11 +403,78 @@ async def search(
 ):
     try:
         limit = max(1, min(int(limit), 40))
+        if src == "spotify":
+            return await _spotify_search(q, limit)
         src = "soundcloud" if src == "soundcloud" else "youtube"
         results = await asyncio.to_thread(_search_sync, q, src, limit)
         return {"results": results}
     except Exception as e:
         return JSONResponse(status_code=200, content={"results": [], "error": str(e)})
+
+
+# ---------------------------------------------------------------------------
+# 3a. Spotify as a place to LOOK. Never a place to play from.
+# ---------------------------------------------------------------------------
+# John: "add spotify up as a search option aswell." Spotify's catalogue has the
+# clean names, the real covers and the right lengths; its audio is locked. So
+# this returns what Spotify calls the song, and the phone finds a copy it can
+# play and rip by that name, the same way a Spotify playlist's songs already
+# are. It uses Spotify's own public search with an app token: the two values
+# below come from an app John creates at developer.spotify.com and types into
+# Render's Environment tab himself. Nothing signs in as a person, and without
+# the two values this answers "spotify_not_set" instead of guessing.
+#   SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET   (SPOTIFY_MARKET optional, default US)
+_sp_tok = {"v": "", "exp": 0.0}
+
+
+async def _spotify_token(client) -> str:
+    import time as _time
+    cid = os.getenv("SPOTIFY_CLIENT_ID", "").strip()
+    sec = os.getenv("SPOTIFY_CLIENT_SECRET", "").strip()
+    if not (cid and sec):
+        return ""
+    if _sp_tok["v"] and _time.time() < _sp_tok["exp"] - 60:
+        return _sp_tok["v"]
+    r = await client.post("https://accounts.spotify.com/api/token",
+                          data={"grant_type": "client_credentials"}, auth=(cid, sec))
+    if r.status_code != 200:
+        raise RuntimeError(f"Spotify would not give a token ({r.status_code})")
+    j = r.json()
+    _sp_tok["v"] = j.get("access_token") or ""
+    _sp_tok["exp"] = _time.time() + float(j.get("expires_in") or 3600)
+    return _sp_tok["v"]
+
+
+def _spotify_row(it: dict) -> dict:
+    imgs = ((it.get("album") or {}).get("images")) or []
+    # widest first: the middle one is plenty for a row and a third of the bytes
+    thumb = (imgs[1] if len(imgs) > 1 else (imgs[0] if imgs else {})).get("url")
+    return {"id": it.get("id"),
+            "title": it.get("name"),
+            "artist": ", ".join(a.get("name") or "" for a in (it.get("artists") or []) if a.get("name")),
+            "album": (it.get("album") or {}).get("name") or "",
+            "duration": round((it.get("duration_ms") or 0) / 1000) or None,
+            "thumb": thumb,
+            "url": (it.get("external_urls") or {}).get("spotify") or "",
+            "src": "spotify"}
+
+
+async def _spotify_search(q: str, limit: int):
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        tok = await _spotify_token(client)
+        if not tok:
+            return {"results": [], "error": "spotify_not_set"}
+        r = await client.get("https://api.spotify.com/v1/search",
+                             params={"q": q, "type": "track",
+                                     "limit": max(1, min(int(limit), 10)),   # Spotify's own ceiling is 10
+                                     "market": os.getenv("SPOTIFY_MARKET", "US").strip() or "US"},
+                             headers={"Authorization": f"Bearer {tok}"})
+        if r.status_code == 401:
+            _sp_tok["v"] = ""                    # stale token: the next ask fetches a fresh one
+        if r.status_code != 200:
+            return {"results": [], "error": f"spotify {r.status_code}"}
+        items = (((r.json() or {}).get("tracks") or {}).get("items")) or []
+        return {"results": [_spotify_row(it) for it in items if it and it.get("id")]}
 
 
 # ---------------------------------------------------------------------------
@@ -375,6 +570,78 @@ async def list_tracks(url: str = Query(...), limit: int = Query(300)):
 
 
 # ---------------------------------------------------------------------------
+# 3c. GET /link  -- the name of the song a pasted link points at
+# ---------------------------------------------------------------------------
+# John: "when im searching a song it needs to be able to take the full link."
+# The phone cannot read Spotify's or YouTube's pages itself (browsers block a
+# page reading another site), so it asks here. Spotify is only ever READ for
+# the song's name: its audio is locked, so the phone then searches YouTube or
+# SoundCloud for that name, as it already does for a Spotify playlist's songs.
+_LINK_YT = re.compile(r"^(?:https?://)?(?:www\.|m\.|music\.)?(?:youtube\.com/(?:watch\?(?:\S*?&)?v=|shorts/|embed/|live/)"
+                      r"|youtu\.be/)([A-Za-z0-9_-]{11})", re.I)
+_LINK_SP = re.compile(r"^(?:https?://)?open\.spotify\.com/(?:intl-[a-z]{2}(?:-[a-z]{2})?/)?(?:embed/)?track/([A-Za-z0-9]{10,})", re.I)
+_LINK_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+
+
+async def _link_get(client, url):
+    r = await client.get(url, headers={"User-Agent": _LINK_UA, "Accept-Language": "en-US,en;q=0.9"})
+    r.raise_for_status()
+    return r.text
+
+
+async def _spotify_name(client, sid):
+    import html as _h
+    import json as _j
+    try:
+        h = await _link_get(client, f"https://open.spotify.com/embed/track/{sid}")
+        m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', h, re.S)
+        ent = _j.loads(m.group(1))["props"]["pageProps"]["state"]["data"]["entity"] if m else {}
+        title = ent.get("title") or ent.get("name") or ""
+        artist = ", ".join(a.get("name", "") for a in (ent.get("artists") or [])
+                           if isinstance(a, dict) and a.get("name")) or ent.get("subtitle") or ""
+        if title and artist:
+            return {"artist": str(artist).strip(), "title": str(title).strip()}
+    except Exception:
+        pass
+    try:
+        h = await _link_get(client, f"https://open.spotify.com/track/{sid}")
+        t = re.search(r"<title>(.*?)</title>", h, re.S)
+        t = _h.unescape(t.group(1)).strip() if t else ""
+        m = re.match(r"^(.*?)\s+-\s+song(?:\s+and\s+lyrics)?\s+by\s+(.*?)\s*\|\s*Spotify\s*$", t, re.I)
+        if m:
+            return {"artist": m.group(2).strip(), "title": m.group(1).strip()}
+    except Exception:
+        pass
+    return {"artist": "", "title": ""}
+
+
+@app.get("/link")
+async def link_info(url: str = Query(...)):
+    url = (url or "").strip()
+    try:
+        async with httpx.AsyncClient(timeout=12, follow_redirects=True) as client:
+            m = _LINK_YT.match(url)
+            if m:
+                vid = m.group(1)
+                try:
+                    import json as _j
+                    j = _j.loads(await _link_get(
+                        client, f"https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch?v={vid}"))
+                    return {"kind": "youtube", "id": vid, "title": j.get("title") or "",
+                            "artist": j.get("author_name") or ""}
+                except Exception:
+                    return {"kind": "youtube", "id": vid, "title": "", "artist": ""}
+            m = _LINK_SP.match(url)
+            if m:
+                got = await _spotify_name(client, m.group(1))
+                return dict(got, kind="spotify", id=m.group(1))
+    except Exception as e:
+        return JSONResponse(status_code=200, content={"error": str(e)[:200]})
+    return {"kind": "", "error": "Paste a YouTube video link or a Spotify song link"}
+
+
+# ---------------------------------------------------------------------------
 # 4. GET /stream  -- resolve best audio and proxy it to the phone
 # ---------------------------------------------------------------------------
 def _is_hls(url: str, proto: str = "") -> bool:
@@ -419,12 +686,12 @@ def _resolve_audio_sync(src: str, vid: str):
     else:
         target = vid if str(vid).startswith("http") else f"https://www.youtube.com/watch?v={vid}"
 
-    # FAIL FAST. YouTube refuses this server's address — it is a datacenter IP
-    # and every player client comes back "failed to extract any player
-    # response". With no limits set, yt-dlp worked through all five clients
-    # with retries for FORTY SIX SECONDS before giving up, and the phone just
-    # sat there. It is going to fail either way; it should fail quickly enough
-    # for the app to move on to SoundCloud, which works.
+    # FAIL FAST. With no limits set, yt-dlp once worked through five player
+    # clients with retries for FORTY SIX SECONDS before giving up, and the
+    # phone just sat there. If YouTube is going to refuse, it should refuse
+    # quickly enough for the app to move on to SoundCloud. Whether YouTube
+    # refuses this server at all is what GET /selftest reports; the old note
+    # here said it always does, and that was never actually observed.
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
@@ -435,15 +702,19 @@ def _resolve_audio_sync(src: str, vid: str):
         # else in this function.
         "format": ("bestaudio[protocol^=http][ext=m4a]/bestaudio[protocol^=http][ext=mp3]"
                    "/bestaudio[protocol^=http]/bestaudio/best"),
-        "extractor_args": _YT_EXTRACTOR_ARGS,
         "socket_timeout": 8,
         "retries": 0,
         "extractor_retries": 0,
         "fragment_retries": 0,
         "noplaylist": True,
     }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(target, download=False)
+
+    def _go(extra):
+        with yt_dlp.YoutubeDL({**ydl_opts, **extra}) as ydl:
+            return ydl.extract_info(target, download=False)
+
+    # SoundCloud needs no YouTube settings; YouTube tries what last worked.
+    info = _go({}) if src == "soundcloud" else _yt_try(_go)
 
     # If a playlist/search slipped through, take the first entry.
     if info and "entries" in info:
@@ -499,8 +770,8 @@ async def stream(
         # to this server", and so the logs are readable at a glance.
         return JSONResponse(status_code=502,
                             content={"error": str(e)[:300], "src": src,
-                                     "hint": ("YouTube refuses this server's address; "
-                                              "SoundCloud is the audio path")
+                                     "hint": ("YouTube audio did not resolve on this "
+                                              "server; /selftest says why")
                                      if src == "youtube" else ""})
 
     # Forward the client's Range header (for seeking) plus the headers yt-dlp
@@ -734,16 +1005,19 @@ def _rip_sync(src: str, vid: str):
         "format": "bestaudio/best",
         "outtmpl": outtmpl,
         "noplaylist": True,
-        "extractor_args": _YT_EXTRACTOR_ARGS,
         "postprocessors": [{
             "key": "FFmpegExtractAudio",
             "preferredcodec": "mp3",
             "preferredquality": "0",
         }],
     }
+
+    def _go(extra):
+        with yt_dlp.YoutubeDL({**ydl_opts, **extra}) as ydl:
+            return ydl.extract_info(target, download=True)
+
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(target, download=True)
+        info = _go({}) if src == "soundcloud" else _yt_try(_go)
     except Exception:
         shutil.rmtree(workdir, ignore_errors=True)   # a refused download leaves no temp dir behind
         raise
@@ -1235,6 +1509,52 @@ _XM_UA = "PrimeRip/1.0 (DJ crate tool; contact office@primecarega.org)"
 _XM_CACHE: dict = {}
 
 
+# how old a cached rotation may be before it stops being worth showing. The
+# fresh window is 60s; this is only the fallback for when the feed is down.
+_XM_STALE_MAX = 900          # fifteen minutes
+
+
+def _xm_when(v) -> float:
+    """Epoch seconds for whatever shape a log row's timestamp arrives in. 0.0
+    when it cannot be read. The log publishes UTC, so a naive stamp is UTC."""
+    import datetime as _dtm
+    if v is None:
+        return 0.0
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        f = float(v)
+        return f / 1000.0 if f > 1e11 else f
+    st = str(v).strip()
+    if not st:
+        return 0.0
+    if st.isdigit():
+        f = float(st)
+        return f / 1000.0 if f > 1e11 else f
+    d = None
+    try:
+        d = _dtm.datetime.fromisoformat(st.replace("Z", "+00:00"))
+    except Exception:
+        try:
+            from email.utils import parsedate_to_datetime
+            d = parsedate_to_datetime(st)
+        except Exception:
+            return 0.0
+    if d is None:
+        return 0.0
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=_dtm.timezone.utc)
+    try:
+        return d.timestamp()
+    except Exception:
+        return 0.0
+
+
+def _xm_iso(when: float) -> str:
+    import datetime as _dtm
+    if not when:
+        return ""
+    return _dtm.datetime.fromtimestamp(when, _dtm.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 @app.get("/xm_now")
 async def xm_now(channel: str = Query(...), limit: int = Query(12)):
     import re as _re, time as _t
@@ -1245,19 +1565,40 @@ async def xm_now(channel: str = Query(...), limit: int = Query(12)):
     now = _t.time()
     hit = _XM_CACHE.get(ch)
     if hit and now - hit[0] < 60:
-        return {"ok": True, "channel": ch, "plays": hit[1][:limit], "cached": True}
+        return {"ok": True, "channel": ch, "plays": hit[1][:limit],
+                "cached": True, "age": int(now - hit[0])}
     try:
         async with httpx.AsyncClient(timeout=12, headers={"User-Agent": _XM_UA, "Accept": "application/json"}) as c:
-            r = await c.get(f"https://xmplaylist.com/api/station/{ch}")
+            # a live log must not come back out of a CDN cache. Headers only:
+            # this API validates its query string and answers 400 to a param it
+            # does not know, so a cache-busting ?_= breaks every live read.
+            r = await c.get(f"https://xmplaylist.com/api/station/{ch}",
+                            headers={"Cache-Control": "no-cache, no-store, max-age=0",
+                                     "Pragma": "no-cache"})
             r.raise_for_status()
             data = r.json()
     except Exception as e:
-        if hit:
-            return {"ok": True, "channel": ch, "plays": hit[1][:limit], "stale": True}
-        return JSONResponse(status_code=200, content={"ok": False, "error": f"xmplaylist did not answer: {str(e)[:100]}"})
+        # A STALE COPY IS ONLY GOOD FOR SO LONG. John: "the sirius xm is only
+        # showing songs from an hour ago under the live button, it was showing
+        # current plays." When xmplaylist stops answering this handed back the
+        # last good list with no age limit at all — an hour old, two hours old,
+        # whatever was in memory — and the phone had no way to know, so it drew
+        # it under a heading that says "live". Say how old it is, and past
+        # _XM_STALE_MAX stop pretending there is a rotation to show.
+        if hit and (now - hit[0]) <= _XM_STALE_MAX:
+            return {"ok": True, "channel": ch, "plays": hit[1][:limit],
+                    "stale": True, "age": int(now - hit[0])}
+        return JSONResponse(status_code=200, content={
+            "ok": False, "age": int(now - hit[0]) if hit else 0,
+            "error": f"xmplaylist did not answer: {str(e)[:100]}"})
     rows = data.get("results") if isinstance(data, dict) else data
     plays = []
-    for row in (rows or [])[:40]:
+    # NEWEST FIRST BY THE CLOCK, THEN CUT. This used to keep the first 40 rows
+    # in whatever order the log served them and call that the live rotation, so
+    # a change at the far end put two-hour-old plays at the top of the phone's
+    # Live screen. John: "the radio shows songs from 2 hrs ago not the most
+    # recent live like it use to."
+    for row in (rows or []):
         tr = row.get("track") or {}
         title = str(tr.get("title") or "").strip()
         if not title:
@@ -1272,11 +1613,25 @@ async def xm_now(channel: str = Query(...), limit: int = Query(12)):
             elif site == "youtube" and url:
                 m = _re.search(r"[?&]v=([A-Za-z0-9_-]{6,})", url)
                 yt = m.group(1) if m else ""
+        _w = 0.0
+        for _k in ("timestamp", "start_time", "startTime", "time", "played_at", "playedAt"):
+            _w = _xm_when(row.get(_k))
+            if _w:
+                break
         plays.append({"artist": ", ".join(str(a) for a in arts if a) if isinstance(arts, list) else str(arts or ""),
                       "title": title, "art": sp.get("albumImageMedium") or sp.get("albumImageLarge") or "",
-                      "ts": row.get("timestamp") or "", "sc": sc, "yt": yt})
+                      "ts": _xm_iso(_w) or (str(row.get("timestamp") or "")), "ts_epoch": _w,
+                      "sc": sc, "yt": yt})
+    if any(p["ts_epoch"] for p in plays):
+        plays.sort(key=lambda p: p["ts_epoch"], reverse=True)
+    plays = plays[:40]
     _XM_CACHE[ch] = (now, plays)
-    return {"ok": True, "channel": ch, "plays": plays[:limit]}
+    _newest = max([p["ts_epoch"] for p in plays] or [0.0])
+    _age = int(now - _newest) if _newest else 0
+    # the answer is only as live as the newest play in it, so say which
+    return {"ok": True, "channel": ch, "plays": plays[:limit],
+            "newest_ts": _xm_iso(_newest), "newest_age": _age,
+            "stale": bool(_newest) and _age > _XM_STALE_MAX}
 
 
 @app.post("/list_add")

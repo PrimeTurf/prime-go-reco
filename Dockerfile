@@ -5,6 +5,11 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
+# yt-dlp has needed a JavaScript engine to read YouTube since late 2025, and
+# deno is the one it looks for by default. Without it YouTube songs do not
+# resolve at all. This copies the single deno binary from its official image.
+COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+
 WORKDIR /app
 
 # Install Python deps first for better layer caching.

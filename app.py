@@ -49,7 +49,7 @@ _YT_EXTRACTOR_ARGS = {"youtube": {"player_client": _YT_CLIENTS}}
 # first. Whichever one last worked is remembered and tried first next time.
 # When both have just failed, only one is tried for ten minutes, so a phone
 # waiting on a song is never kept waiting twice.
-BUILD = "2026-12-25c"
+BUILD = "2026-12-25d"
 _YT_MODES = ["list", "auto"] if _YT_ENV else ["auto", "list"]
 _yt_state = {"mode": _YT_MODES[0], "down_at": 0.0, "ok_at": 0.0, "error": ""}
 
@@ -395,16 +395,164 @@ def _yt_rank(r: dict) -> float:
     return score
 
 
+# ---------------------------------------------------------------------------
+# MUSIC ONLY.
+# ---------------------------------------------------------------------------
+# John: "IF I TYPE IN SEARCH IN THE YUMA ITS GOING TO JUST FIND THE SONG THAT I
+# THINK IM LOOKING FIOR SO I DONT WANT IT TO FIND OTHER VIDEOS I WANT IT TO FIND
+# MUSIC ONLY."
+#
+# A YouTube search is a search of videos: reactions, tutorials, festival sets,
+# a one hour loop, a short. Three things turn it into a search for the song:
+#   1. YouTube Music is asked which SONGS it files under those words. Those ids
+#      are songs by definition, and they come back in its own best first order.
+#   2. Anything that is plainly not a song is dropped: too short, too long, or
+#      named like a reaction, a tutorial, a set, a loop.
+#   3. What is left is ordered by how well its name answers the words typed,
+#      then by whether it is the clean audio upload, then by plays.
+# Only when the phone asks for it (music=1). The YouTube tab stays a plain
+# YouTube search, for the day he wants a set or a video on purpose.
+_NOT_A_SONG = re.compile(
+    r"\b(reaction|reacts?|reacting|tutorial|how to|lesson|interview|podcast|vlog|review|trailer|teaser|"
+    r"behind the scenes|making of|breakdown|explained|karaoke|nightcore|slowed|sped up|8d audio|bass boosted|"
+    r"\d+ ?hours?|\d+ ?hrs?|loop|full set|dj set|live set|live at|live from|live @|boiler room|"
+    r"full album|compilation|playlist|mix 20\d\d|megamix|mashup|type beat|drum cover|guitar cover|piano cover|"
+    r"cover by|dance video|choreography|fan ?made|unboxing|gameplay)\b|#shorts", re.I)
+_SONG_MIN_S, _SONG_MAX_S = 50, 14 * 60
+
+
+def _fold_words(s: str) -> list:
+    import unicodedata
+    s = unicodedata.normalize("NFD", str(s or "")).encode("ascii", "ignore").decode("ascii").lower()
+    return [w for w in re.split(r"[^a-z0-9]+", s) if w]
+
+
+def _is_a_song(r: dict, qwords: list) -> bool:
+    title = r.get("title") or ""
+    # a word he TYPED is never a reason to throw the result away ("live", "loop")
+    # every such word in the name is looked at: if he typed any one of them he
+    # asked for this kind of thing ("in the yuma tutorial") and it stays
+    junk = [m.group(0) for m in _NOT_A_SONG.finditer(title)]
+    if junk and not any(w in qwords for j in junk for w in _fold_words(j)):
+        return False
+    d = r.get("duration")
+    try:
+        d = float(d) if d else 0
+    except (TypeError, ValueError):
+        d = 0
+    if d and not (_SONG_MIN_S <= d <= _SONG_MAX_S):
+        return False
+    return True
+
+
+def _song_rank(r: dict, qwords: list, music_pos) -> float:
+    import math
+    title = (r.get("title") or "").lower()
+    artist = (r.get("artist") or "").lower()
+    have = set(_fold_words(title) + _fold_words(artist))
+    hit = sum(1 for w in qwords if w in have)
+    frac = (hit / len(qwords)) if qwords else 0.0
+    # THE WORDS HE TYPED COME FIRST. Everything else only ever breaks a tie
+    # between results that answer them equally well: a catalogue song that
+    # matches three words of five must not outrank the remix that matches all
+    # five, so the bonuses shrink with the square of the match.
+    score = 100.0 * frac
+    near = frac * frac
+    if music_pos is not None:
+        score += (45 - min(music_pos, 9) * 3) * near  # YouTube Music calls it a song; its own order counts
+    if artist.endswith("- topic") or " - topic" in artist:
+        score += 22 * near                            # the clean catalogue audio
+    for k in ("official audio", "(audio)", "original mix", "extended mix"):
+        if k in title:
+            score += 8
+    for k in ("official video", "official music video", "music video", "visualizer", "lyric"):
+        if k in title:
+            score -= 6
+    # a remix, an edit or a live cut he did not ask for sits below the song itself
+    for k in ("remix", "edit", "bootleg", "flip", "vip", "live", "acoustic", "cover", "instrumental"):
+        if k in _fold_words(title) and k not in qwords:
+            score -= 12
+    views = r.get("views") or 0
+    if views:
+        score += min(math.log10(views + 10) * 2.5, 20)
+    return score
+
+
+def _yt_music_ids(query: str, limit: int = 10) -> list:
+    """The ids YouTube Music files under SONGS for these words, best first.
+    [] when it will not answer; the caller carries on without it."""
+    from urllib.parse import quote_plus
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True,
+            "playlistend": limit, "socket_timeout": 8, "retries": 0, "extractor_retries": 0}
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"https://music.youtube.com/search?q={quote_plus(query)}#songs", download=False)
+        out = []
+        for e in (info or {}).get("entries") or []:
+            if e and e.get("id") and re.fullmatch(r"[A-Za-z0-9_-]{11}", str(e["id"])):
+                out.append((e["id"], e.get("title") or ""))
+        return out[:limit]
+    except Exception:
+        return []
+
+
+async def _yt_author(client, vid: str) -> str:
+    """Who uploaded a video, from YouTube's public oEmbed. '' when it will not say."""
+    try:
+        r = await client.get(f"https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch?v={vid}")
+        if r.status_code == 200:
+            return str((r.json() or {}).get("author_name") or "")
+    except Exception:
+        pass
+    return ""
+
+
+async def _music_search(q: str, limit: int) -> dict:
+    qwords = _fold_words(q)
+    plain, songs = await asyncio.gather(
+        asyncio.to_thread(_search_sync, q, "youtube", max(limit, 15)),
+        asyncio.to_thread(_yt_music_ids, q, 10))
+    pos = {vid: i for i, (vid, _t) in enumerate(songs)}
+    by_id = {r.get("id"): r for r in plain if r and r.get("id")}
+    # songs YouTube Music knows that the plain search did not return: named by
+    # the catalogue, and the artist asked for once each (three at most)
+    missing = [(vid, t) for vid, t in songs if vid not in by_id][:3]
+    if missing:
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            authors = await asyncio.gather(*[_yt_author(client, vid) for vid, _t in missing])
+        for (vid, t), who in zip(missing, authors):
+            by_id[vid] = {"id": vid, "title": t, "artist": who, "duration": None,
+                          "thumb": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg", "views": None, "src": "youtube"}
+    rows = [r for r in by_id.values() if _is_a_song(r, qwords)]
+    # at least half the words he typed have to be in the name, or it is not an answer
+    def _hits(r):
+        have = set(_fold_words(r.get("title")) + _fold_words(r.get("artist")))
+        return sum(1 for w in qwords if w in have)
+    need = (len(qwords) + 1) // 2
+    close = [r for r in rows if r.get("id") in pos or _hits(r) >= need]
+    rows = close or rows
+    rows.sort(key=lambda r: _song_rank(r, qwords, pos.get(r.get("id"))), reverse=True)
+    for r in rows:
+        r["song"] = r.get("id") in pos               # YouTube Music files it as a song
+        a = r.get("artist") or ""
+        if a.lower().endswith(" - topic"):
+            r["artist"] = a[:-8]                     # "Chris Lake - Topic" is Chris Lake
+    return {"results": rows[:limit], "music": True, "catalogue": len(songs)}
+
+
 @app.get("/search")
 async def search(
     q: str = Query(...),
     src: str = Query("youtube"),
     limit: int = Query(15),
+    music: int = Query(0),
 ):
     try:
         limit = max(1, min(int(limit), 40))
         if src == "spotify":
             return await _spotify_search(q, limit)
+        if music and src != "soundcloud":
+            return await _music_search(q, limit)
         src = "soundcloud" if src == "soundcloud" else "youtube"
         results = await asyncio.to_thread(_search_sync, q, src, limit)
         return {"results": results}

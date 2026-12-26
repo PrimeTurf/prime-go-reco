@@ -49,7 +49,7 @@ _YT_EXTRACTOR_ARGS = {"youtube": {"player_client": _YT_CLIENTS}}
 # first. Whichever one last worked is remembered and tried first next time.
 # When both have just failed, only one is tried for ten minutes, so a phone
 # waiting on a song is never kept waiting twice.
-BUILD = "2026-12-26a"
+BUILD = "2026-12-26b"
 _YT_MODES = ["list", "auto"] if _YT_ENV else ["auto", "list"]
 _yt_state = {"mode": _YT_MODES[0], "down_at": 0.0, "ok_at": 0.0, "error": ""}
 
@@ -824,6 +824,12 @@ def _pick_progressive(info):
     return best[1], best[2], best[3]
 
 
+def _is_preview(fmt) -> bool:
+    """A 30 second sample, not the track. yt-dlp names these formats itself."""
+    return ("preview" in str((fmt or {}).get("format_id") or "").lower()
+            or "/preview/" in str((fmt or {}).get("url") or ""))
+
+
 def _pick_hls(info):
     """The HLS audio stream that costs least to turn into a file: mp3 and aac
     can be copied as they are; anything else has to be re encoded."""
@@ -978,12 +984,30 @@ def _resolve_audio_sync(src: str, vid: str):
     http_headers = info.get("http_headers") or {}
     proto = (info.get("protocol") or "").lower()
 
+    # A THIRTY SECOND CLIP IS NOT THE SONG. For a track SoundCloud keeps behind
+    # its paid tier, every stream it offers is a 30 second preview. The service
+    # used to hand that over as if it were the song, so it played half a minute
+    # and stopped. yt-dlp marks those streams; they are set aside here, and if
+    # nothing else is on offer the answer is an honest no, so the phone goes
+    # and gets the whole song another way instead of a clip of it.
+    if src == "soundcloud":
+        every = info.get("formats") or []
+        full = [f for f in every if not _is_preview(f)]
+        if every and not full:
+            raise RuntimeError("SoundCloud only gives a 30 second preview of this track")
+        info = {**info, "formats": full}
+        if _is_preview({"format_id": info.get("format_id"), "url": url}):
+            url, proto = None, ""                    # the pick was a clip: choose again from the full ones
+
     if not url or _is_hls(url, proto):
         picked = _pick_progressive(info)
         if picked:
             url, ext, http_headers = picked
         elif not url:
-            raise RuntimeError("could not resolve audio url")
+            h = _pick_hls(info)
+            if not h:
+                raise RuntimeError("could not resolve audio url")
+            return h[1], h[2], "hls:" + h[0]
         else:
             # ONLY HLS ON OFFER. Serving the playlist itself would hand the
             # phone a text file named like a song (the bug _pick_progressive

@@ -49,7 +49,7 @@ _YT_EXTRACTOR_ARGS = {"youtube": {"player_client": _YT_CLIENTS}}
 # first. Whichever one last worked is remembered and tried first next time.
 # When both have just failed, only one is tried for ten minutes, so a phone
 # waiting on a song is never kept waiting twice.
-BUILD = "2026-12-25e"
+BUILD = "2026-12-26a"
 _YT_MODES = ["list", "auto"] if _YT_ENV else ["auto", "list"]
 _yt_state = {"mode": _YT_MODES[0], "down_at": 0.0, "ok_at": 0.0, "error": ""}
 
@@ -824,8 +824,111 @@ def _pick_progressive(info):
     return best[1], best[2], best[3]
 
 
+def _pick_hls(info):
+    """The HLS audio stream that costs least to turn into a file: mp3 and aac
+    can be copied as they are; anything else has to be re encoded."""
+    best = None
+    for fmt in (info.get("formats") or []):
+        u = fmt.get("url")
+        if not u or fmt.get("acodec") == "none" or not _is_hls(u, fmt.get("protocol") or ""):
+            continue
+        ac = (fmt.get("acodec") or "").lower()
+        ext = (fmt.get("ext") or "").lower()
+        kind = "mp3" if ("mp3" in ac or ext == "mp3") else ("aac" if (ac.startswith("mp4a") or "aac" in ac or ext in ("m4a", "aac")) else "other")
+        pref = {"mp3": 2, "aac": 3, "other": 1}[kind]          # aac first: better sound for the size
+        rank = (pref, fmt.get("abr") or fmt.get("tbr") or 0)
+        if best is None or rank > best[0]:
+            best = (rank, kind, u, fmt.get("http_headers") or info.get("http_headers") or {})
+    return (best[1], best[2], best[3]) if best else None
+
+
+# ---------------------------------------------------------------------------
+# HLS -> ONE FILE
+# ---------------------------------------------------------------------------
+# John: "when i was playing a track off of soundcloud i think it wasnt wanting
+# to play first it wanted to send it to the desktop first."
+#
+# An <audio> tag wants one file it can ask for in ranges. An HLS stream is a
+# list of a few hundred small pieces. ffmpeg (already in this image) joins the
+# pieces into one file, without re encoding when the audio is mp3 or aac, which
+# takes a second or two for a whole song from here. The file is kept for a
+# while, so the phone's follow up range requests, a seek, or playing it again
+# are served straight off disk.
+_HLS_DIR = os.path.join(tempfile.gettempdir(), "pg_hls")
+_HLS_KEEP_S = 45 * 60
+_HLS_MAX_FILES = 40
+_hls_locks = {}
+
+
+def _hls_sweep():
+    import time as _time
+    try:
+        names = [os.path.join(_HLS_DIR, n) for n in os.listdir(_HLS_DIR)]
+    except Exception:
+        return
+    names.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0)
+    now = _time.time()
+    for i, p in enumerate(names):
+        try:
+            if now - os.path.getmtime(p) > _HLS_KEEP_S or i < len(names) - _HLS_MAX_FILES:
+                os.remove(p)
+        except Exception:
+            pass
+
+
+def _hls_build_sync(url: str, headers: dict, kind: str, out_base: str):
+    """Join the stream into out_base + ext. Returns (path, content_type)."""
+    os.makedirs(_HLS_DIR, exist_ok=True)
+    hdr = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items()
+                  if k and v and k.lower() not in ("range", "accept-encoding"))
+    plans = []
+    if kind == "aac":
+        plans.append((".m4a", "audio/mp4", ["-c:a", "copy", "-movflags", "+faststart", "-f", "mp4"]))
+    if kind == "mp3":
+        plans.append((".mp3", "audio/mpeg", ["-c:a", "copy", "-f", "mp3"]))
+    # the fallback for everything, and for a copy that would not join
+    plans.append((".mp3", "audio/mpeg", ["-c:a", "libmp3lame", "-b:a", "192k", "-f", "mp3"]))
+    last = "ffmpeg did not run"
+    for ext, ctype, args in plans:
+        final = out_base + ext
+        tmp = out_base + ".part" + ext
+        cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+        if hdr:
+            cmd += ["-headers", hdr]
+        cmd += ["-i", url, "-vn", "-map", "0:a:0"] + args + [tmp]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if p.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 2048:
+                os.replace(tmp, final)
+                return final, ctype
+            last = (p.stderr or "").strip().splitlines()[-1][:200] if (p.stderr or "").strip() else f"ffmpeg exit {p.returncode}"
+        except Exception as e:                       # noqa: BLE001
+            last = str(e)[:200]
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+    raise RuntimeError(f"the stream could not be joined into a file: {last}")
+
+
+async def _hls_file(key: str, url: str, headers: dict, kind: str):
+    """(path, content_type) for this track's HLS stream as one file, built once."""
+    import hashlib, time as _time
+    base = os.path.join(_HLS_DIR, hashlib.sha1(key.encode("utf-8")).hexdigest())
+    lock = _hls_locks.setdefault(key, asyncio.Lock())
+    async with lock:                                 # the phone asks twice at once; build it once
+        for ext, ctype in ((".m4a", "audio/mp4"), (".mp3", "audio/mpeg")):
+            p = base + ext
+            if os.path.exists(p) and _time.time() - os.path.getmtime(p) < _HLS_KEEP_S:
+                return p, ctype
+        await asyncio.to_thread(_hls_sweep)
+        return await asyncio.to_thread(_hls_build_sync, url, headers, kind, base)
+    # (the lock table stays small: one entry a track, and tracks are few)
+
+
 def _resolve_audio_sync(src: str, vid: str):
-    """Return (url, http_headers, content_type) for the best audio-only format."""
+    """Return (url, http_headers, content_type) for the best audio-only format.
+    content_type is "hls:<kind>" when the only stream on offer is HLS."""
     if src == "soundcloud":
         # yt-dlp accepts full soundcloud URLs; ids from search are usually URLs.
         target = vid if str(vid).startswith("http") else f"https://soundcloud.com/{vid}"
@@ -882,10 +985,17 @@ def _resolve_audio_sync(src: str, vid: str):
         elif not url:
             raise RuntimeError("could not resolve audio url")
         else:
-            # Only HLS on offer. Serving the playlist would hand the phone a
-            # text file named like a song, which is exactly the bug this
-            # guards: better a clear error than silent nonsense.
-            raise RuntimeError("only an HLS stream is available for this track")
+            # ONLY HLS ON OFFER. Serving the playlist itself would hand the
+            # phone a text file named like a song (the bug _pick_progressive
+            # guards). It used to stop here with an error, and the phone then
+            # gave up on SoundCloud for that song and sent it to the laptop.
+            # More and more SoundCloud uploads are offered ONLY this way, so
+            # "an error" had quietly become "most songs". The stream is handed
+            # back marked as HLS, and /stream turns it into one plain file
+            # (see _hls_file). Protected tracks never get this far: yt-dlp
+            # refuses them above, and nothing here tries to open them.
+            kind, hurl, hheaders = _pick_hls(info) or ("other", url, http_headers)
+            return hurl, hheaders, "hls:" + kind
 
     if ext in ("m4a", "mp4", "aac"):
         content_type = "audio/mp4"
@@ -919,6 +1029,15 @@ async def stream(
                                      "hint": ("YouTube audio did not resolve on this "
                                               "server; /selftest says why")
                                      if src == "youtube" else ""})
+
+    if str(content_type).startswith("hls:"):
+        # one plain file, with real ranges and a real length (see _hls_file)
+        try:
+            path, ctype = await _hls_file(f"{src}:{id}", url, up_headers, content_type[4:])
+        except Exception as e:
+            return JSONResponse(status_code=502, content={"error": str(e)[:300], "src": src, "hint": ""})
+        from fastapi.responses import FileResponse
+        return FileResponse(path, media_type=ctype, headers={"Cache-Control": "no-store"})
 
     # Forward the client's Range header (for seeking) plus the headers yt-dlp
     # says are needed to fetch the media from the CDN.
